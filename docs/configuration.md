@@ -96,6 +96,38 @@ to disable the hook.
 
 ### Multiple Cameras
 
+To activate camera switching:
+
+1. Configure at least two webcams in Moonraker (for example, through Mainsail
+   or Fluidd) and check that each webcam has a working snapshot URL.
+2. Add the following settings to the existing `[timelapse]` section in
+   `moonraker.conf`. Use your webcam names exactly as configured; names are
+   case-sensitive. If the section does not exist, add it as shown:
+
+   ```ini
+   # moonraker.conf
+   [timelapse]
+   additional_cameras: Front, Side, Back
+   camera_switch_interval: 100
+   ```
+
+3. Ensure `[include timelapse.cfg]` is present in `printer.cfg`. Restart
+   Moonraker to load the settings and restart Klipper if the macro file was
+   installed or changed. Do not restart either service during a print.
+4. Run `GET_TIMELAPSE_SETUP` in the printer console. It should report camera
+   switching as enabled, the selected camera names, and the switch interval.
+   If a camera is missing, check its name and the Moonraker log.
+
+The cameras take turns contributing frames to **one** timelapse video; they do
+not capture simultaneously or produce separate videos. In the example above,
+frames 1-100 use `Front`, frames 101-200 use `Side`, frames 201-300 use
+`Back`, and the cycle repeats. Trigger frames using the configured layermacro
+or hyperlapse mode, as described above.
+
+To disable switching, set `additional_cameras:` to an empty value in the
+`[timelapse]` section and restart Moonraker. The normal single-camera selection
+will be used.
+
 #### additional_cameras
 A comma-separated list of camera names to cycle through. Each name must match (case sensitive) a camera configured in Moonraker's webcam namespace and have a snapshot URL.
 When this list is non-empty, it is the complete camera selection and the
