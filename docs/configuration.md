@@ -94,6 +94,41 @@ Specifies an optional G-code macro to run after a render completes successfully.
 The macro is run before `TIMELAPSE_RENDER` resumes the print and it is verified that the outputfile exists. Leave this empty
 to disable the hook.
 
+### Multiple Cameras
+
+#### additional_cameras
+A comma-separated list of camera names to cycle through. Each name must match (case sensitive) a camera configured in Moonraker's webcam namespace and have a snapshot URL.
+When this list is non-empty, it is the complete camera selection and the
+`camera` setting is ignored. This lets you select cameras without including the
+first camera. For example: If you have 3 cameras Side, Front, Back
+
+```ini
+additional_cameras: Front, Back
+```
+
+This cycles through only `Front` and `Back`, in order.
+Camera switching is not supported with `gphoto2_camera_model`.
+
+#### camera_switch_interval
+The number of frames between camera switches. Default is 5.
+
+- In **layermacro** mode: 1 frame = 1 layer change, so a value of 50 means
+  the camera switches every 50 layers.
+- In **hyperlapse** mode: 1 frame = 1 snapshot cycle (e.g. every 30s),
+  so a value of 50 means the camera switches every 50 snapshots.
+
+With `camera_switch_interval: 50` and three configured cameras, the pattern is:
+
+| Frames 1-50 | Frames 51-100 | Frames 101-150 | Frames 151-200 |
+|-------------|---------------|----------------|-----------------|
+| Camera 1    | Camera 2      | Camera 3       | Camera 1        |
+
+
+Note: If cameras have different rotation/flip settings, the component
+will automatically apply per-frame transforms so that all frames are correctly
+oriented in the final video. For best results, ensure all cameras output
+similar resolutions.
+
 ### Takeframe specific
 
 #### camera
@@ -253,6 +288,8 @@ does.
 #wget_skip_cert_check: False
 #wget_timeout: 5.0
 #gphoto2_camera_model: Nikon DSC D40 (PTP mode)
+#additional_cameras: Front, Back
+#camera_switch_interval: 50
 
 ```
 

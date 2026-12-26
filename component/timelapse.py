@@ -8,6 +8,7 @@ import logging
 import os
 import glob
 import re
+import shlex
 import shutil
 import asyncio
 from datetime import datetime
@@ -18,7 +19,8 @@ from zipfile import ZipFile
 from typing import (
     TYPE_CHECKING,
     Dict,
-    Any
+    Any,
+    List
 )
 if TYPE_CHECKING:
     from confighelper import ConfigHelper
@@ -49,6 +51,8 @@ class Timelapse:
         self.hyperlapserunning = False
         self.printing = False
         self.noWebcamDb = False
+        self.per_frame_transforms_applied = False
+        self.camera_configs: List[Dict[str, Any]] = []
 
         self.confighelper = confighelper
         self.server = confighelper.get_server()
@@ -105,7 +109,9 @@ class Timelapse:
             'duplicatelastframe': 5,
             'previewimage': True,
             'saveframes': False,
-            'gcode_after_render': ''
+            'gcode_after_render': '',
+            'additional_cameras': "",
+            'camera_switch_interval': 5,
         }
 
         # Get Config from Database and overwrite defaults
@@ -172,7 +178,7 @@ class Timelapse:
             self.webrequest_lastframeinfo)
 
     async def component_init(self) -> None:
-        await self.getWebcamConfig()
+        await self.getWebcamConfigs()
 
     def overwriteDbconfigWithConfighelper(self) -> None:
         blockedsettings = []
@@ -275,6 +281,168 @@ class Timelapse:
                          f"rotation: {self.config['rotation']}"
                          )
 
+    async def getWebcamConfigs(self) -> None:
+        """Refresh selected cameras, or the configured default camera."""
+        configured_cameras = [
+            name.strip()
+            for name in self.config['additional_cameras'].split(',')
+            if name.strip()
+        ]
+        if self.config['gphoto2_camera_model'] and configured_cameras:
+            logging.error(
+                "timelapse: additional_cameras cannot be used with gphoto2"
+            )
+            self.camera_configs = []
+            return
+        if not configured_cameras:
+            await self.getWebcamConfig()
+            self.camera_configs = [{
+                'name': self.config['camera'],
+                'url': self.config['snapshoturl'],
+                'flip_x': self.config['flip_x'],
+                'flip_y': self.config['flip_y'],
+                'rotation': self.config['rotation']
+            }]
+            return
+
+        self.camera_configs = []
+        try:
+            wcmgr: WebcamManager = self.server.lookup_component("webcam")
+            cams = wcmgr.get_webcams()
+            seen_names = set()
+            for webcam_name in configured_cameras:
+                if webcam_name in seen_names:
+                    logging.warning(
+                        f"timelapse: ignoring duplicate camera '{webcam_name}'"
+                    )
+                    continue
+                seen_names.add(webcam_name)
+                if webcam_name not in cams:
+                    logging.warning(
+                        f"timelapse: camera '{webcam_name}' not found in "
+                        f"webcam config. Available: {list(cams.keys())}"
+                    )
+                    continue
+
+                cam_dict = cams[webcam_name].as_dict()
+                snapshoturl = cam_dict['snapshot_url']
+                if not snapshoturl.startswith('http'):
+                    if not snapshoturl.startswith('/'):
+                        snapshoturl = "http://localhost/" + snapshoturl
+                    else:
+                        snapshoturl = "http://localhost" + snapshoturl
+                camera_config = {
+                    'name': webcam_name,
+                    'url': snapshoturl,
+                    'flip_x': cam_dict['flip_horizontal'],
+                    'flip_y': cam_dict['flip_vertical'],
+                    'rotation': cam_dict['rotation']
+                }
+                self.camera_configs.append(camera_config)
+            if not self.camera_configs:
+                logging.error(
+                    "timelapse: none of the configured additional_cameras "
+                    f"were found. Available: {list(cams.keys())}"
+                )
+        except Exception:
+            self.camera_configs = []
+            logging.exception("timelapse: error getting configured camera list")
+
+    def get_active_camera(self) -> int:
+        """Return the 1-based camera index selected for this frame."""
+        camera_count = max(1, len(self.camera_configs))
+        if camera_count == 1:
+            return 1
+        interval = max(1, self.config['camera_switch_interval'])
+        group = (self.framecount - 1) // interval
+        return group % camera_count + 1
+
+    def _cameras_have_different_transforms(self) -> bool:
+        """Check whether any additional camera needs a different transform."""
+        primary = self.camera_configs[0] if self.camera_configs else {
+            'flip_x': self.config['flip_x'],
+            'flip_y': self.config['flip_y'],
+            'rotation': self.config['rotation']
+        }
+        return any(
+            camera['flip_x'] != primary['flip_x']
+            or camera['flip_y'] != primary['flip_y']
+            or camera['rotation'] != primary['rotation']
+            for camera in self.camera_configs[1:]
+        )
+
+    def _build_filter_for_camera(self, camera_num: int) -> str:
+        """Build ffmpeg filter string for the specified camera."""
+        if 1 <= camera_num <= len(self.camera_configs):
+            camera = self.camera_configs[camera_num - 1]
+            flip_x = camera['flip_x']
+            flip_y = camera['flip_y']
+            rotation = camera['rotation']
+        else:
+            flip_x = self.config['flip_x']
+            flip_y = self.config['flip_y']
+            rotation = self.config['rotation']
+
+        if rotation == 90 and flip_y:
+            return "transpose=3"
+        elif rotation == 90:
+            return "transpose=1"
+        elif rotation == 180:
+            return "hflip,vflip"
+        elif rotation == 270 and flip_y:
+            return "transpose=0"
+        elif rotation == 270:
+            return "transpose=2"
+        elif rotation > 0:
+            pi = 3.141592653589793
+            rot = str(rotation * (pi / 180))
+            return "rotate=" + rot
+        elif flip_x and flip_y:
+            return "hflip,vflip"
+        elif flip_x:
+            return "hflip"
+        elif flip_y:
+            return "vflip"
+        return ""
+
+    async def apply_frame_transform(
+        self, framefile: str, camera_num: int
+    ) -> bool:
+        """Apply camera-specific rotation/flip to a captured frame.
+        Only applies transforms when cameras have different settings."""
+        if not self._cameras_have_different_transforms():
+            return True
+
+        filter_str = self._build_filter_for_camera(camera_num)
+        if not filter_str:
+            self.per_frame_transforms_applied = True
+            return True
+
+        filepath = self.temp_dir + framefile
+        tmpfile = filepath + ".tmp.jpg"
+        cmd = (f"{self.ffmpeg_binary_path} -i '{filepath}'"
+               f" -vf '{filter_str}' '{tmpfile}' -y")
+
+        shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
+        scmd = shell_cmd.build_shell_command(cmd, None)
+        try:
+            cmdstatus = await scmd.run(timeout=5., verbose=False)
+            if cmdstatus:
+                shutil.move(tmpfile, filepath)
+                self.per_frame_transforms_applied = True
+                return True
+            else:
+                logging.error(
+                    f"per-frame transform failed for {framefile}"
+                )
+                if os.path.exists(tmpfile):
+                    os.remove(tmpfile)
+        except Exception:
+            logging.exception(f"Error applying frame transform: {cmd}")
+            if os.path.exists(tmpfile):
+                os.remove(tmpfile)
+        return False
+
     async def webrequest_lastframeinfo(self,
                                        webrequest: WebRequest
                                        ) -> Dict[str, Any]:
@@ -299,7 +467,9 @@ class Timelapse:
                 'park_custom_pos_y', 'park_custom_pos_dz',
                 'park_travel_speed', 'park_retract_speed',
                 'park_extrude_speed', 'park_retract_distance',
-                'park_extrude_distance', 'park_time', 'fw_retract'
+                'park_extrude_distance', 'park_time', 'fw_retract',
+                'additional_cameras',
+                'camera_switch_interval'
             ]
             modechanged = False
 
@@ -332,6 +502,15 @@ class Timelapse:
                         else:
                             logging.info("Webcam Namespace not intialized, "
                                          "please restart moonraker service!")
+
+                    if setting == "additional_cameras":
+                        if not self.noWebcamDb:
+                            await self.getWebcamConfigs()
+                        else:
+                            logging.info(
+                                "Webcam Namespace not initialized, "
+                                "please restart moonraker service!"
+                            )
 
                     if setting in settingsWithGcodechange:
                         gcodechange = True
@@ -368,6 +547,16 @@ class Timelapse:
         ioloop.spawn_callback(self.stop_hyperlapse)
 
     async def setgcodevariables(self) -> None:
+        camera_names = [
+            str(camera['name']) for camera in self.camera_configs
+            if camera['name']
+        ]
+        configured_camera_names = ", ".join(camera_names)
+        multi_camera_enabled = len(self.camera_configs) > 1
+        quote = chr(39)
+        escaped_camera_names = configured_camera_names.replace(
+            quote, quote + chr(92) + quote + quote
+        )
         gcommand = "_SET_TIMELAPSE_SETUP " \
             + f" ENABLE={self.config['enabled']}" \
             + f" VERBOSE={self.config['gcode_verbose']}" \
@@ -383,6 +572,9 @@ class Timelapse:
             + f" EXTRUDE_DISTANCE={self.config['park_extrude_distance']}" \
             + f" PARK_TIME={self.config['park_time']}" \
             + f" FW_RETRACT={self.config['fw_retract']}" \
+            + f" MULTI_CAMERA={multi_camera_enabled}" \
+            + f" CAMERAS='{escaped_camera_names}'" \
+            + f" CAMERA_SWITCH_INTERVAL={self.config['camera_switch_interval']}"
 
         logging.debug(f"run gcommand: {gcommand}")
         try:
@@ -466,55 +658,56 @@ class Timelapse:
 
     async def newframe(self) -> None:
         # make sure webcamconfig is uptodate before grabbing a new frame
-        await self.getWebcamConfig()
+        await self.getWebcamConfigs()
+        if not self.camera_configs:
+            self.notify_event({
+                'action': 'newframe',
+                'status': 'error'
+            })
+            self.takingframe = False
+            return
 
         self.framecount += 1
         framefile = "frame" + str(self.framecount).zfill(6) + ".jpg"
         self.lastframefile = framefile
-
         result = {'action': 'newframe'}
-        cmdstatus = False
+        active_cam = self.get_active_camera()
 
-        # Route to appropriate camera handler
         if self.config['gphoto2_camera_model'] != "":
             framepath = os.path.join(self.temp_dir, framefile)
-            # Build gphoto2 command
-            # --camera selects which camera to use needs model from gphoto2 --auto-detect
-            # --capture-image-and-download folder/file captures and downloads in one operation
-            cmd = f"gphoto2 --camera '{self.config['gphoto2_camera_model']}' --capture-image-and-download --filename '{framepath}'"
-            logging.debug(f"Executing gphoto2 command: {cmd}")
-
-            shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
-            scmd = shell_cmd.build_shell_command(cmd, None)
-
-            try:
-                cmdstatus = await scmd.run(timeout=self.wget_timeout, verbose=False)
-            except Exception:
-                logging.exception(f"Error executing gphoto2 command: {cmd}")
-
+            model = shlex.quote(self.config['gphoto2_camera_model'])
+            cmd = (f"gphoto2 --camera {model} --capture-image-and-download "
+                   f"--filename {shlex.quote(framepath)}")
         else:
-            # Default webcam capture via wget
             options = ""
             if self.wget_skip_cert:
                 options += "--no-check-certificate "
-
-            cmd = "wget " + options + self.config['snapshoturl'] \
-                  + " -O " + self.temp_dir + framefile
-            logging.debug(f"cmd: {cmd}")
+            snapshot_url = self.camera_configs[active_cam - 1]['url']
+            cmd = "wget " + options + shlex.quote(snapshot_url) \
+                  + " -O " + shlex.quote(self.temp_dir + framefile)
+        logging.debug(f"cmd: {cmd} (camera {active_cam})")
 
         shell_cmd: SCMDComp = self.server.lookup_component('shell_command')
         scmd = shell_cmd.build_shell_command(cmd, None)
+        cmdstatus = False
         try:
             cmdstatus = await scmd.run(timeout=self.wget_timeout, verbose=False)
         except Exception:
             logging.exception(f"Error running cmd '{cmd}'")
 
-        # Process result
+        if cmdstatus and len(self.camera_configs) > 1:
+            cmdstatus = await self.apply_frame_transform(framefile, active_cam)
+            if not cmdstatus:
+                framepath = os.path.join(self.temp_dir, framefile)
+                if os.path.exists(framepath):
+                    os.remove(framepath)
+
         if cmdstatus:
             result.update({
                 'frame': str(self.framecount),
                 'framefile': framefile,
-                'status': 'success'
+                'status': 'success',
+                'camera': active_cam
             })
         else:
             logging.info(f"getting newframe failed: {cmd}")
@@ -570,6 +763,7 @@ class Timelapse:
                 os.remove(filepath)
         self.framecount = 0
         self.lastframefile = ""
+        self.per_frame_transforms_applied = False
 
     def call_saveFramesZip(self) -> None:
         ioloop = IOLoop.current()
@@ -628,7 +822,7 @@ class Timelapse:
         result = {'action': 'render'}
 
         # make sure webcamconfig is uptodate for the rotation/flip feature
-        await self.getWebcamConfig()
+        await self.getWebcamConfigs()
 
         if not filelist:
             msg = "no frames to render, skip"
@@ -707,6 +901,19 @@ class Timelapse:
                 filterParam = " -vf 'hflip'"
             elif self.config['flip_y']:
                 filterParam = " -vf 'vflip'"
+
+            if self.config['additional_cameras'] and self.camera_configs:
+                camera_filter = self._build_filter_for_camera(1)
+                filterParam = f" -vf '{camera_filter}'" if camera_filter else ""
+
+            # Skip global transforms if per-frame transforms were applied
+            # (multiple cameras with different orientations)
+            if self.per_frame_transforms_applied:
+                filterParam = ""
+                logging.info(
+                    "timelapse: skipping global rotation/flip "
+                    "(per-frame transforms applied for multiple cameras)"
+                )
 
             # build shell command
             cmd = self.ffmpeg_binary_path \
