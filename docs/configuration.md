@@ -94,6 +94,73 @@ Specifies an optional G-code macro to run after a render completes successfully.
 The macro is run before `TIMELAPSE_RENDER` resumes the print and it is verified that the outputfile exists. Leave this empty
 to disable the hook.
 
+### Multiple Cameras
+
+To activate camera switching:
+
+1. Configure at least two webcams in Moonraker (for example, through Mainsail
+   or Fluidd) and check that each webcam has a working snapshot URL.
+2. Add the following settings to the existing `[timelapse]` section in
+   `moonraker.conf`. Use your webcam names exactly as configured; names are
+   case-sensitive. If the section does not exist, add it as shown:
+
+   ```ini
+   # moonraker.conf
+   [timelapse]
+   additional_cameras: Front, Side, Back
+   camera_switch_interval: 100
+   ```
+
+3. Ensure `[include timelapse.cfg]` is present in `printer.cfg`. Restart
+   Moonraker to load the settings and restart Klipper if the macro file was
+   installed or changed. Do not restart either service during a print.
+4. Run `GET_TIMELAPSE_SETUP` in the printer console. It should report camera
+   switching as enabled, the selected camera names, and the switch interval.
+   If a camera is missing, check its name and the Moonraker log.
+
+The cameras take turns contributing frames to **one** timelapse video; they do
+not capture simultaneously or produce separate videos. In the example above,
+frames 1-100 use `Front`, frames 101-200 use `Side`, frames 201-300 use
+`Back`, and the cycle repeats. Trigger frames using the configured layermacro
+or hyperlapse mode, as described above.
+
+To disable switching, set `additional_cameras:` to an empty value in the
+`[timelapse]` section and restart Moonraker. The normal single-camera selection
+will be used.
+
+#### additional_cameras
+A comma-separated list of camera names to cycle through. Each name must match (case sensitive) a camera configured in Moonraker's webcam namespace and have a snapshot URL.
+When this list is non-empty, it is the complete camera selection and the
+`camera` setting is ignored. This lets you select cameras without including the
+first camera. For example: If you have 3 cameras Side, Front, Back
+
+```ini
+additional_cameras: Front, Back
+```
+
+This cycles through only `Front` and `Back`, in order.
+Camera switching is not supported with `gphoto2_camera_model`.
+
+#### camera_switch_interval
+The number of frames between camera switches. Default is 5.
+
+- In **layermacro** mode: 1 frame = 1 layer change, so a value of 50 means
+  the camera switches every 50 layers.
+- In **hyperlapse** mode: 1 frame = 1 snapshot cycle (e.g. every 30s),
+  so a value of 50 means the camera switches every 50 snapshots.
+
+With `camera_switch_interval: 50` and three configured cameras, the pattern is:
+
+| Frames 1-50 | Frames 51-100 | Frames 101-150 | Frames 151-200 |
+|-------------|---------------|----------------|-----------------|
+| Camera 1    | Camera 2      | Camera 3       | Camera 1        |
+
+
+Note: If cameras have different rotation/flip settings, the component
+will automatically apply per-frame transforms so that all frames are correctly
+oriented in the final video. For best results, ensure all cameras output
+similar resolutions.
+
 ### Takeframe specific
 
 #### camera
@@ -253,6 +320,8 @@ does.
 #wget_skip_cert_check: False
 #wget_timeout: 5.0
 #gphoto2_camera_model: Nikon DSC D40 (PTP mode)
+#additional_cameras: Front, Back
+#camera_switch_interval: 50
 
 ```
 
