@@ -1,28 +1,27 @@
 # Installation
 
-This document provides a guide on how to install Moonraker-timelapse component.
-As this is a plugin to Moonraker, Moonraker and klipper needs to be installed
-before hand.
+This guide explains how to install the Moonraker-timelapse component.
+Moonraker and Klipper must already be installed.
 
 ## Installing the component
 
-To install the Component you need to connect to your Raspberrypi via ssh and
-execute following commands:
+Connect to your printer host via SSH and run:
 
-```
-cd ~/
-git clone https://github.com/mainsail-crew/moonraker-timelapse.git
-cd ~/moonraker-timelapse
+```bash
+cd ~
+git clone https://github.com/MoltenOre/moonraker-timelapse-remastered.git
+cd ~/moonraker-timelapse-remastered
 make install
 ```
 
-This will clone the repository and execute the installer script.
+The installer requires sudo access, installs `wget`, and may offer to install
+`ffmpeg`. It stops and restarts Moonraker and Klipper and links the component and
+macro files into their respective directories. **Do not install while printing.**
+Back up any existing timelapse component or macro files before running it: the
+installer may replace them.
 
-> **NOTE:** The script assumes that Klipper is in your home directory under
-> "klipper": `${HOME}/klipper` and "moonraker": `${HOME}\moonraker`.
-
-> **NOTE:** Currently, there is a dummy systemd service installed
-> to satisfy moonraker's update manager which also restarts Moonraker and Klipper.
+> **NOTE:** The script assumes that Klipper and Moonraker are installed at
+> `${HOME}/klipper` and `${HOME}/moonraker`.
 
 > **NOTE:** Render functionality depends on ffmpeg in '/usr/bin/ffmpeg'.
 > MainsailOS and fluiddPi have it installed there already. If you setup your OS
@@ -33,19 +32,38 @@ This will clone the repository and execute the installer script.
 
 ## Enable updating with moonraker update manager
 
-This repo can be updated with the update manager of moonraker. To do so
-add following to your 'moonraker.conf'
+To enable updates for this checkout, add the following to `moonraker.conf` and
+restart Moonraker. If an `[update_manager timelapse]` section already exists,
+replace it rather than adding a second section.
 
-```
+```ini
 # moonraker.conf
 
 [update_manager timelapse]
 type: git_repo
 primary_branch: main
-path: ~/moonraker-timelapse
-origin: https://github.com/mainsail-crew/moonraker-timelapse.git
+path: ~/moonraker-timelapse-remastered
+origin: https://github.com/MoltenOre/moonraker-timelapse-remastered.git
 managed_services: klipper moonraker
 ```
+
+## Migrating from the original repository
+
+1. Stop printing and back up your Moonraker and Klipper configuration, any
+   customized timelapse macro or component, and any local changes in the old
+   checkout. The installer replaces the links or files used by the active
+   component and macro.
+2. Follow [Installing the component](#installing-the-component). This creates
+   a separate `~/moonraker-timelapse-remastered` checkout; it does not remove
+   the original `~/moonraker-timelapse` checkout.
+3. Keep your existing `[timelapse]` settings in `moonraker.conf` and the
+   `[include timelapse.cfg]` line in `printer.cfg`. Review any customizations
+   before applying them to the new component or macro.
+4. Replace the old `[update_manager timelapse]` section with the remastered
+   configuration above, or remove the old section if you do not want update
+   manager integration. Restart Moonraker after changing its configuration.
+5. Verify the component and macros work before removing the old checkout or
+   its backups.
 
 # Configuration
 
